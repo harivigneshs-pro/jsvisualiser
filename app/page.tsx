@@ -1,91 +1,137 @@
 // app/page.tsx
 "use client";
 
-import { useState, useEffect, useRef } from 'react';
-import Editor from '@monaco-editor/react';
+import { useState, useEffect, useRef, useCallback } from 'react';
+import Editor, { OnMount } from '@monaco-editor/react';
 import { DynamicInterpreter } from '../utils/interpreter';
 import { VisualizerState } from '../types/visualizer';
 import CallStack from '../components/CallStack';
 import QueueBox from '../components/QueueBox';
 import WebApiBox from '../components/WebApiBox';
+import EventLoopRing from '../components/EventLoopRing';
 import TemplateSelector, { TEMPLATES } from '../components/TemplateSelector';
 import ChatBot from '../components/ChatBot';
 
+type MonacoEditorInstance = Parameters<OnMount>[0];
+type MonacoNamespace = Parameters<OnMount>[1];
+
+const EMPTY_STATE: VisualizerState = {
+  callStack: [],
+  webAPIs: [],
+  microtaskQueue: [],
+  macrotaskQueue: [],
+  consoleLogs: [],
+  consoleEntries: [],
+  currentLine: 0,
+  phase: 'idle',
+  description: 'Ready to compile and step through JavaScript execution',
+  error: null,
+};
+
+const SPEED_OPTIONS = [
+  { label: '0.5x', ms: 1600 },
+  { label: '1x', ms: 900 },
+  { label: '2x', ms: 450 },
+  { label: '4x', ms: 220 },
+];
+
 export default function Home() {
   const [code, setCode] = useState(TEMPLATES[0].code);
+  const [compiledCode, setCompiledCode] = useState(TEMPLATES[0].code);
   const [currentTemplateId, setCurrentTemplateId] = useState(TEMPLATES[0].id);
-  const [timeline, setTimeline] = useState<VisualizerState[]>([]);
+  const [timeline, setTimeline] = useState<VisualizerState[]>(() =>
+    new DynamicInterpreter(TEMPLATES[0].code).generateSteps()
+  );
   const [stepIndex, setStepIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
-  const [playSpeed, setPlaySpeed] = useState(1000); // speed in ms
+  const [playSpeed, setPlaySpeed] = useState(900);
+  const [isEditorMounted, setIsEditorMounted] = useState(false);
+  const [copiedLogs, setCopiedLogs] = useState(false);
 
-  // Monaco Editor Reference
-  const editorRef = useRef<any>(null);
-  const monacoRef = useRef<any>(null);
-  const [decorations, setDecorations] = useState<string[]>([]);
+  const editorRef = useRef<MonacoEditorInstance | null>(null);
+  const monacoRef = useRef<MonacoNamespace | null>(null);
+  const decorationsRef = useRef<string[]>([]);
+  const codeRef = useRef(code);
 
-  const currentState = timeline[stepIndex] || {
-    callStack: [],
-    webAPIs: [],
-    microtaskQueue: [],
-    macrotaskQueue: [],
-    consoleLogs: [],
-    currentLine: 0
-  };
-
-  // Compile and run the interpreter to generate timelines
-  const handleRunInterpreter = async (sourceCode = code) => {
-    const interpreter = new DynamicInterpreter(sourceCode);
-    const steps = await interpreter.generateAllSteps();
-    setTimeline(steps);
-    setStepIndex(0);
-    setIsPlaying(false);
-  };
-
-  // Run automatically on first mount
   useEffect(() => {
-    handleRunInterpreter(TEMPLATES[0].code);
-  }, []);
+    codeRef.current = code;
+  }, [code]);
 
-  // Handle template selection
+  const safeStepIndex = timeline.length > 0 ? Math.min(stepIndex, timeline.length - 1) : 0;
+  const currentState = timeline[safeStepIndex] || EMPTY_STATE;
+  const isDirty = code !== compiledCode;
+
+  const handleRunInterpreter = useCallback(
+    (sourceCode: string = code) => {
+      const interpreter = new DynamicInterpreter(sourceCode);
+      const steps = interpreter.generateSteps();
+      setCompiledCode(sourceCode);
+      setTimeline(steps);
+      setStepIndex(0);
+      setIsPlaying(false);
+    },
+    [code]
+  );
+
   const handleTemplateSelect = (newCode: string) => {
     setCode(newCode);
     handleRunInterpreter(newCode);
   };
 
-  // Editor Mount Callback
-  const handleEditorDidMount = (editor: any, monaco: any) => {
-    editorRef.current = editor;
-    monacoRef.current = monaco;
+  const handleResetTemplate = () => {
+    const template = TEMPLATES.find((t) => t.id === currentTemplateId) || TEMPLATES[0];
+    setCode(template.code);
+    handleRunInterpreter(template.code);
   };
 
-  // Apply Line Highlighting inside Monaco whenever currentLine changes
+  const handleTogglePlay = useCallback(() => {
+    if (timeline.length <= 1) return;
+    setIsPlaying((prev) => {
+      if (!prev && safeStepIndex >= timeline.length - 1) {
+        setStepIndex(0);
+      }
+      return !prev;
+    });
+  }, [timeline.length, safeStepIndex]);
+
+  const handleEditorDidMount: OnMount = (editor, monaco) => {
+    editorRef.current = editor;
+    monacoRef.current = monaco;
+
+    // Bind Ctrl/Cmd + Enter inside Monaco to compile & run
+    editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => {
+      const latestCode = editor.getValue();
+      handleRunInterpreter(latestCode);
+    });
+
+    setIsEditorMounted(true);
+  };
+
+  // Sync Monaco line highlight whenever step or editor readiness changes
   useEffect(() => {
     const editor = editorRef.current;
     const monaco = monacoRef.current;
-    if (!editor || !monaco) return;
+    if (!editor || !monaco || !isEditorMounted) return;
 
-    const line = currentState.currentLine;
+    const line = !isDirty ? currentState.currentLine : 0;
     if (line > 0) {
-      const newDecorations = editor.deltaDecorations(decorations, [
+      decorationsRef.current = editor.deltaDecorations(decorationsRef.current, [
         {
           range: new monaco.Range(line, 1, line, 1),
           options: {
             isWholeLine: true,
             className: 'active-execution-line',
-            glyphMarginClassName: 'active-execution-glyph'
-          }
-        }
+            glyphMarginClassName: 'active-execution-glyph',
+          },
+        },
       ]);
-      setDecorations(newDecorations);
       editor.revealLineInCenterIfOutsideViewport(line);
     } else {
-      const newDecorations = editor.deltaDecorations(decorations, []);
-      setDecorations(newDecorations);
+      decorationsRef.current = editor.deltaDecorations(decorationsRef.current, []);
     }
-  }, [currentState.currentLine, stepIndex]);
+  }, [currentState.currentLine, safeStepIndex, isEditorMounted, isDirty]);
 
-  // Autoplay Effect
+  // Autoplay interval
   useEffect(() => {
     if (!isPlaying || timeline.length === 0) return;
 
@@ -93,229 +139,444 @@ export default function Home() {
       setStepIndex((prev) => {
         if (prev < timeline.length - 1) {
           return prev + 1;
-        } else {
-          setIsPlaying(false);
-          return prev;
         }
+        setIsPlaying(false);
+        return prev;
       });
     }, playSpeed);
 
     return () => clearInterval(interval);
-  }, [isPlaying, timeline, playSpeed]);
+  }, [isPlaying, timeline.length, playSpeed]);
+
+  // Global keyboard shortcuts (outside editor & text inputs)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+        e.preventDefault();
+        handleRunInterpreter(codeRef.current);
+        return;
+      }
+
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.closest('.monaco-editor') !== null);
+
+      if (isTyping) return;
+
+      if (e.key === 'ArrowRight') {
+        e.preventDefault();
+        setIsPlaying(false);
+        setStepIndex((prev) => Math.min(timeline.length - 1, prev + 1));
+      } else if (e.key === 'ArrowLeft') {
+        e.preventDefault();
+        setIsPlaying(false);
+        setStepIndex((prev) => Math.max(0, prev - 1));
+      } else if (e.key === ' ') {
+        e.preventDefault();
+        handleTogglePlay();
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        setIsPlaying(false);
+        setStepIndex(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        setIsPlaying(false);
+        setStepIndex(Math.max(0, timeline.length - 1));
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [handleRunInterpreter, handleTogglePlay, timeline.length]);
 
   const handleEditorChange = (val: string | undefined) => {
     setCode(val || '');
-    // Stop autoplay and reset timeline when code is modified
     setIsPlaying(false);
-    if (editorRef.current && monacoRef.current) {
-      setDecorations(editorRef.current.deltaDecorations(decorations, []));
+  };
+
+  const handleCopyLogs = async () => {
+    if (currentState.consoleLogs.length === 0) return;
+    try {
+      await navigator.clipboard.writeText(currentState.consoleLogs.join('\n'));
+      setCopiedLogs(true);
+      setTimeout(() => setCopiedLogs(false), 1500);
+    } catch {
+      // Ignore clipboard failures
     }
   };
 
+  const consoleEntries =
+    currentState.consoleEntries && currentState.consoleEntries.length > 0
+      ? currentState.consoleEntries
+      : currentState.consoleLogs.map((message) => ({
+          type: 'log' as const,
+          message,
+          line: 0,
+        }));
+
+  const progressPct =
+    timeline.length > 1 ? Math.round((safeStepIndex / (timeline.length - 1)) * 100) : 0;
+
   return (
-    <main className="flex flex-col h-screen bg-slate-950 text-slate-50 p-6 overflow-hidden">
-      
-      {/* APP TOP CONTROLS NAVBAR SECTION */}
-      <header className="flex flex-col md:flex-row justify-between items-start md:items-center pb-4 border-b border-slate-800 mb-4 gap-4 flex-shrink-0">
-        <div>
-          <h1 className="text-xl font-extrabold bg-gradient-to-r from-teal-400 to-blue-500 bg-clip-text text-transparent">
-            JS Architecture Runtime Engine Visualizer
-          </h1>
-          <p className="text-xs text-slate-400 font-mono mt-0.5">
-            {timeline.length > 0 
-              ? `Step Frame: ${stepIndex + 1} / ${timeline.length} (Line Focus: ${currentState.currentLine || 'N/A'})` 
-              : "Paste scripts & compile to visualize architecture stack transitions"}
-          </p>
+    <main className="bg-observatory-grid flex flex-col min-h-screen lg:h-screen lg:overflow-hidden text-slate-100 p-4 lg:p-5 gap-4">
+      {/* TOP NAVIGATION & COMMAND HEADER */}
+      <header className="flex flex-col md:flex-row justify-between items-start md:items-center gap-3 pb-3 border-b border-white/10 flex-shrink-0">
+        <div className="flex items-center gap-3">
+          <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-teal-400/20 via-sky-500/20 to-purple-500/20 border border-teal-400/35 flex items-center justify-center shadow-lg shadow-teal-950/30">
+            <span className="font-mono font-extrabold text-sm bg-gradient-to-r from-teal-300 to-sky-400 bg-clip-text text-transparent">
+              JS
+            </span>
+          </div>
+          <div>
+            <div className="flex items-center gap-2">
+              <h1 className="text-base sm:text-lg font-bold tracking-tight text-slate-50">
+                Runtime Observatory
+              </h1>
+              <span className="hidden sm:inline-flex items-center text-[10px] font-mono px-2 py-0.5 rounded-full bg-teal-500/10 text-teal-300 border border-teal-500/25">
+                Event Loop · AST Tracer
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400 font-mono">
+              Inspect Call Stack, Web APIs, Microtasks, Macrotasks, Promises &amp; async/await
+            </p>
+          </div>
         </div>
-        
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Preset Selector */}
-          <TemplateSelector 
-            onSelect={handleTemplateSelect} 
+
+        <div className="flex flex-wrap items-center gap-2.5 w-full md:w-auto justify-end">
+          <TemplateSelector
+            onSelect={handleTemplateSelect}
             currentTemplateId={currentTemplateId}
             setCurrentTemplateId={setCurrentTemplateId}
           />
 
-          <div className="flex gap-2 self-end">
-            <button 
-              onClick={() => handleRunInterpreter(code)} 
-              className="bg-teal-600 hover:bg-teal-500 font-bold text-xs px-4 py-2.5 rounded-lg transition-all duration-300 shadow-md shadow-teal-950/40 text-slate-100 flex items-center gap-1.5 cursor-pointer"
-            >
-              Compile & Run 🚀
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={handleResetTemplate}
+            className="bg-white/5 hover:bg-white/10 text-slate-300 border border-white/10 font-medium text-xs px-3 py-2.5 rounded-xl transition cursor-pointer"
+            title="Reset code to selected preset"
+          >
+            Reset
+          </button>
+
+          <button
+            type="button"
+            onClick={() => handleRunInterpreter(code)}
+            className="bg-gradient-to-r from-teal-500 to-sky-500 hover:from-teal-400 hover:to-sky-400 text-slate-950 font-bold text-xs px-4 py-2.5 rounded-xl transition-all shadow-lg shadow-teal-500/20 flex items-center gap-2 cursor-pointer"
+            title="Compile & Trace (Ctrl+Enter)"
+          >
+            <svg viewBox="0 0 20 20" className="w-3.5 h-3.5" fill="currentColor">
+              <path d="M6.3 2.841A1.5 1.5 0 004 4.11V15.89a1.5 1.5 0 002.3 1.269l9.344-5.89a1.5 1.5 0 000-2.538L6.3 2.84z" />
+            </svg>
+            <span>{isDirty ? 'Recompile & Run' : 'Compile & Run'}</span>
+            <kbd className="hidden sm:inline-block text-[9px] font-mono bg-slate-950/20 px-1.5 py-0.5 rounded">
+              Ctrl+↵
+            </kbd>
+          </button>
         </div>
       </header>
 
-      {/* DASHBOARD CORE CONTENT GRID */}
-      <div className="flex flex-1 gap-6 min-h-0">
-        
-        {/* LEFT COLUMN PANEL: SOURCE EDITOR & TERMINAL CONSOLE */}
-        <div className="w-5/12 flex flex-col gap-4 h-full min-h-0">
-          {/* Monaco Editor Container */}
-          <div className="flex-1 rounded-xl border border-slate-800 overflow-hidden bg-slate-900 shadow-2xl relative">
-            <div className="absolute top-2 right-2 z-10 bg-slate-950/80 backdrop-blur text-[10px] text-teal-400 font-mono px-2 py-0.5 rounded border border-teal-500/20">
-              Source Code
-            </div>
-            <Editor
-              height="100%"
-              theme="vs-dark"
-              defaultLanguage="javascript"
-              value={code}
-              options={{ 
-                fontSize: 13, 
-                minimap: { enabled: false }, 
-                wordWrap: "on",
-                lineNumbers: "on",
-                scrollBeyondLastLine: false,
-                automaticLayout: true
-              }}
-              onMount={handleEditorDidMount}
-              onChange={handleEditorChange}
-            />
-          </div>
-          
-          {/* Console Terminal Logs */}
-          <div className="h-44 bg-slate-900 border border-slate-800 rounded-xl p-4 font-mono text-xs flex flex-col shadow-inner">
-            <div className="flex justify-between items-center border-b border-slate-800 pb-2 mb-2">
-              <span className="text-slate-500 font-bold uppercase tracking-wider">Console Outputs</span>
-              <span className="text-[10px] text-slate-400 font-semibold">{currentState.consoleLogs.length} entries</span>
-            </div>
-            <div className="flex-1 overflow-y-auto space-y-1 text-teal-400 custom-scrollbar pr-1">
-              {currentState.consoleLogs.map((log, idx) => (
-                <div key={idx} className="border-l-2 border-teal-500/30 pl-2 py-0.5 hover:bg-slate-800/30">
-                  <span className="text-teal-600 mr-1.5 font-bold">&gt;</span>{log}
+      {/* MAIN TWO-PANE WORKBENCH */}
+      <div className="flex-1 flex flex-col lg:flex-row gap-4 min-h-0">
+        {/* LEFT PANE: SOURCE EDITOR & CONSOLE OUTPUT */}
+        <section className="w-full lg:w-[44%] flex flex-col gap-3.5 min-h-[500px] lg:min-h-0">
+          {/* Code Editor Card */}
+          <div className="flex-1 flex flex-col rounded-2xl border border-white/10 bg-[#0b101b]/95 shadow-2xl overflow-hidden min-h-[280px]">
+            <div className="flex items-center justify-between px-4 py-2.5 border-b border-white/8 bg-slate-950/60 flex-shrink-0">
+              <div className="flex items-center gap-2">
+                <div className="flex gap-1.5">
+                  <span className="w-2.5 h-2.5 rounded-full bg-rose-500/70" />
+                  <span className="w-2.5 h-2.5 rounded-full bg-amber-500/70" />
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-500/70" />
                 </div>
-              ))}
-              {currentState.consoleLogs.length === 0 && (
-                <div className="text-slate-600 italic py-2">No output streams generated yet. Compile & Step to see logs.</div>
+                <span className="text-[11px] font-mono text-slate-300 ml-1">script.js</span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {isDirty ? (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                    Modified · Recompile to trace
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+                    Synced · {timeline.length} frames
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {currentState.error && !isDirty && (
+              <div className="px-4 py-2 bg-red-500/10 border-b border-red-500/25 text-red-300 text-xs font-mono flex items-center gap-2 flex-shrink-0">
+                <span className="font-bold uppercase text-[10px] px-1.5 py-0.5 rounded bg-red-500/20 border border-red-500/30">
+                  Error
+                </span>
+                <span className="truncate">{currentState.error}</span>
+              </div>
+            )}
+
+            <div className="flex-1 min-h-0">
+              <Editor
+                height="100%"
+                theme="vs-dark"
+                defaultLanguage="javascript"
+                value={code}
+                loading={
+                  <div className="h-full w-full flex items-center justify-center bg-[#0b101b] text-slate-400 font-mono text-xs gap-2">
+                    <span className="w-2 h-2 rounded-full bg-teal-400 animate-ping" />
+                    <span>Loading Monaco Editor...</span>
+                  </div>
+                }
+                options={{
+                  fontSize: 13,
+                  lineHeight: 20,
+                  fontFamily:
+                    '"JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, monospace',
+                  minimap: { enabled: false },
+                  wordWrap: 'on',
+                  lineNumbers: 'on',
+                  glyphMargin: true,
+                  padding: { top: 12, bottom: 12 },
+                  scrollBeyondLastLine: false,
+                  automaticLayout: true,
+                  renderLineHighlight: 'none',
+                }}
+                onMount={handleEditorDidMount}
+                onChange={handleEditorChange}
+              />
+            </div>
+          </div>
+
+          {/* Console Output Card */}
+          <div className="h-44 lg:h-48 bg-[#0b101b]/95 border border-white/10 rounded-2xl p-3.5 font-mono text-xs flex flex-col shadow-xl flex-shrink-0">
+            <div className="flex justify-between items-center border-b border-white/8 pb-2 mb-2 flex-shrink-0">
+              <div className="flex items-center gap-2">
+                <span className="text-teal-400 font-bold">&gt;_</span>
+                <span className="text-[11px] text-slate-300 font-bold uppercase tracking-wider">
+                  Console Output
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] text-slate-400 bg-white/5 px-2 py-0.5 rounded-full border border-white/8">
+                  {consoleEntries.length} {consoleEntries.length === 1 ? 'entry' : 'entries'}
+                </span>
+                {consoleEntries.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleCopyLogs}
+                    className="text-[10px] text-slate-400 hover:text-teal-300 px-2 py-0.5 rounded bg-white/5 hover:bg-white/10 border border-white/8 transition cursor-pointer"
+                  >
+                    {copiedLogs ? 'Copied ✓' : 'Copy'}
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto space-y-1 pr-1">
+              {consoleEntries.map((entry, idx) => {
+                const badgeStyle =
+                  entry.type === 'error'
+                    ? 'text-red-300 border-red-500/40 bg-red-500/5'
+                    : entry.type === 'warn'
+                      ? 'text-amber-300 border-amber-500/40 bg-amber-500/5'
+                      : entry.type === 'info'
+                        ? 'text-sky-300 border-sky-500/40 bg-sky-500/5'
+                        : 'text-teal-300 border-teal-500/30 bg-white/[0.02]';
+
+                return (
+                  <div
+                    key={`${idx}-${entry.message}`}
+                    className={`flex items-start justify-between gap-2 border-l-2 pl-2.5 pr-2 py-1 rounded-r-md ${badgeStyle}`}
+                  >
+                    <div className="min-w-0 break-words">
+                      <span className="text-slate-500 mr-2 select-none">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      <span>{entry.message}</span>
+                    </div>
+                    {entry.line > 0 && (
+                      <span className="text-[9px] text-slate-500 flex-shrink-0 pt-0.5">
+                        L{entry.line}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+
+              {consoleEntries.length === 0 && (
+                <div className="text-slate-500 italic py-4 text-center text-[11px]">
+                  No console output at this step yet — advance frames to watch logs stream in.
+                </div>
               )}
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* RIGHT COLUMN PANEL: RUNTIME ARCHITECTURAL QUEUE LAYOUTS */}
-        <div className="w-7/12 flex flex-col gap-4 h-full min-h-0">
-          
-          {/* INTERACTIVE TIMELINE AND PLAYER PANEL */}
-          <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 flex flex-col gap-3 shadow-md flex-shrink-0">
-            <div className="flex items-center justify-between">
+        {/* RIGHT PANE: EVENT LOOP ENGINE, PLAYBACK DECK & RUNTIME QUEUES */}
+        <section className="w-full lg:w-[56%] flex flex-col gap-3.5 min-h-0">
+          {/* Live Event Loop Core & Narration */}
+          <EventLoopRing
+            state={currentState}
+            stepIndex={safeStepIndex}
+            totalSteps={timeline.length}
+            isPlaying={isPlaying}
+          />
+
+          {/* Playback & Timeline Scrubber Deck */}
+          <div className="bg-[#0c111d]/90 border border-white/10 rounded-2xl px-4 py-3 flex flex-col gap-2.5 shadow-lg backdrop-blur-md flex-shrink-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              {/* Play & Speed Pills */}
               <div className="flex items-center gap-2">
                 <button
-                  onClick={() => setIsPlaying(!isPlaying)}
-                  disabled={timeline.length === 0}
-                  className={`px-4 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1 cursor-pointer disabled:opacity-30 ${
-                    isPlaying ? 'bg-amber-600 hover:bg-amber-500 text-white' : 'bg-blue-600 hover:bg-blue-500 text-white'
+                  type="button"
+                  onClick={handleTogglePlay}
+                  disabled={timeline.length <= 1}
+                  className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer disabled:opacity-30 ${
+                    isPlaying
+                      ? 'bg-amber-500 hover:bg-amber-400 text-slate-950'
+                      : 'bg-teal-500 hover:bg-teal-400 text-slate-950'
                   }`}
+                  title="Play / Pause (Space)"
                 >
-                  {isPlaying ? '⏸️ Pause' : '▶️ Play Autoplay'}
+                  {isPlaying ? (
+                    <>
+                      <svg viewBox="0 0 20 20" className="w-3.5 h-3.5" fill="currentColor">
+                        <path d="M5.75 3a.75.75 0 00-.75.75v12.5c0 .414.336.75.75.75h1.5a.75.75 0 00.75-.75V3.75A.75.75 0 007.25 3h-1.5zm7 0a.75.75 0 00-.75.75v12.5c0 .414.336.75.75.75h1.5a.75.75 0 00.75-.75V3.75a.75.75 0 00-.75-.75h-1.5z" />
+                      </svg>
+                      <span>Pause</span>
+                    </>
+                  ) : (
+                    <>
+                      <svg viewBox="0 0 20 20" className="w-3.5 h-3.5" fill="currentColor">
+                        <path d="M6.3 2.841A1.5 1.5 0 004 4.11V15.89a1.5 1.5 0 002.3 1.269l9.344-5.89a1.5 1.5 0 000-2.538L6.3 2.84z" />
+                      </svg>
+                      <span>{safeStepIndex >= timeline.length - 1 ? 'Replay' : 'Play'}</span>
+                    </>
+                  )}
                 </button>
 
-                <div className="flex items-center gap-1 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
-                  <span className="text-[9px] text-slate-500 font-bold uppercase tracking-wide">Speed:</span>
-                  <select
-                    value={playSpeed}
-                    onChange={(e) => setPlaySpeed(Number(e.target.value))}
-                    className="bg-transparent text-slate-300 text-[10px] font-bold focus:outline-none cursor-pointer"
-                  >
-                    <option value={300}>0.3s</option>
-                    <option value={500}>0.5s</option>
-                    <option value={1000}>1.0s</option>
-                    <option value={1500}>1.5s</option>
-                    <option value={2000}>2.0s</option>
-                    <option value={3000}>3.0s</option>
-                  </select>
+                <div className="flex items-center bg-slate-950/80 border border-white/10 rounded-xl p-0.5">
+                  {SPEED_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => setPlaySpeed(opt.ms)}
+                      className={`text-[10px] font-mono px-2 py-1 rounded-lg transition cursor-pointer ${
+                        playSpeed === opt.ms
+                          ? 'bg-white/12 text-teal-300 font-bold'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
               </div>
 
-              {/* Navigation Steps */}
-              <div className="flex gap-2">
-                <button 
-                  onClick={() => setStepIndex(0)} 
-                  disabled={stepIndex === 0 || timeline.length === 0}
-                  className="bg-slate-800 hover:bg-slate-700 disabled:opacity-30 font-semibold text-xs px-2.5 py-1.5 rounded-md transition cursor-pointer"
-                  title="First Step"
+              {/* Step Buttons */}
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPlaying(false);
+                    setStepIndex(0);
+                  }}
+                  disabled={safeStepIndex === 0 || timeline.length === 0}
+                  className="bg-white/5 hover:bg-white/10 border border-white/8 disabled:opacity-30 font-mono text-[11px] px-2.5 py-1.5 rounded-lg transition cursor-pointer"
+                  title="First Step (Home)"
                 >
-                  ⏮️ First
+                  ⏮
                 </button>
-                <button 
-                  onClick={() => stepIndex > 0 && setStepIndex(stepIndex - 1)} 
-                  disabled={stepIndex === 0 || timeline.length === 0} 
-                  className="bg-slate-800 hover:bg-slate-700 disabled:opacity-30 font-semibold text-xs px-2.5 py-1.5 rounded-md transition cursor-pointer"
-                  title="Previous Step"
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPlaying(false);
+                    setStepIndex((prev) => Math.max(0, prev - 1));
+                  }}
+                  disabled={safeStepIndex === 0 || timeline.length === 0}
+                  className="bg-white/5 hover:bg-white/10 border border-white/8 disabled:opacity-30 font-semibold text-xs px-3 py-1.5 rounded-lg transition cursor-pointer"
+                  title="Previous Step (Left Arrow)"
                 >
-                  ◀️ Prev
+                  ◀ Prev
                 </button>
-                <span className="flex items-center px-2 font-mono text-xs font-bold text-slate-300">
-                  {stepIndex + 1} / {Math.max(1, timeline.length)}
-                </span>
-                <button 
-                  onClick={() => stepIndex < timeline.length - 1 && setStepIndex(stepIndex + 1)} 
-                  disabled={stepIndex === timeline.length - 1 || timeline.length === 0} 
-                  className="bg-blue-600 hover:bg-blue-500 disabled:opacity-30 font-semibold text-xs px-2.5 py-1.5 rounded-md transition cursor-pointer"
-                  title="Next Step"
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPlaying(false);
+                    setStepIndex((prev) => Math.min(timeline.length - 1, prev + 1));
+                  }}
+                  disabled={safeStepIndex >= timeline.length - 1 || timeline.length === 0}
+                  className="bg-sky-500 hover:bg-sky-400 text-slate-950 disabled:opacity-30 font-bold text-xs px-3.5 py-1.5 rounded-lg transition cursor-pointer"
+                  title="Next Step (Right Arrow)"
                 >
-                  Next ▶️
+                  Next ▶
                 </button>
-                <button 
-                  onClick={() => setStepIndex(timeline.length - 1)} 
-                  disabled={stepIndex === timeline.length - 1 || timeline.length === 0}
-                  className="bg-slate-800 hover:bg-slate-700 disabled:opacity-30 font-semibold text-xs px-2.5 py-1.5 rounded-md transition cursor-pointer"
-                  title="Last Step"
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsPlaying(false);
+                    setStepIndex(Math.max(0, timeline.length - 1));
+                  }}
+                  disabled={safeStepIndex >= timeline.length - 1 || timeline.length === 0}
+                  className="bg-white/5 hover:bg-white/10 border border-white/8 disabled:opacity-30 font-mono text-[11px] px-2.5 py-1.5 rounded-lg transition cursor-pointer"
+                  title="Last Step (End)"
                 >
-                  Last ⏭️
+                  ⏭
                 </button>
               </div>
             </div>
 
-            {/* Slider Scrub Bar */}
+            {/* Scrubber Bar */}
             <div className="flex items-center gap-3">
-              <span className="text-[10px] text-slate-500 font-mono">0</span>
+              <span className="text-[10px] text-slate-500 font-mono w-8">
+                #{safeStepIndex + 1}
+              </span>
               <input
                 type="range"
                 min={0}
                 max={Math.max(0, timeline.length - 1)}
-                value={stepIndex}
-                disabled={timeline.length === 0}
-                onChange={(e) => setStepIndex(Number(e.target.value))}
-                className="flex-1 accent-teal-500 cursor-pointer h-1.5 bg-slate-950 rounded-lg appearance-none disabled:opacity-30"
+                value={safeStepIndex}
+                disabled={timeline.length <= 1}
+                onChange={(e) => {
+                  setIsPlaying(false);
+                  setStepIndex(Number(e.target.value));
+                }}
+                className="flex-1 accent-teal-400 cursor-pointer h-1.5 bg-slate-800 rounded-lg disabled:opacity-30"
+                aria-label="Execution step timeline"
               />
-              <span className="text-[10px] text-slate-500 font-mono">{Math.max(0, timeline.length - 1)}</span>
+              <span className="text-[10px] text-slate-400 font-mono w-10 text-right">
+                {progressPct}%
+              </span>
             </div>
           </div>
 
-          {/* GRID OF ARCHITECTURAL BOXES */}
-          <div className="flex-1 grid grid-cols-2 grid-rows-2 gap-4 min-h-0 overflow-y-auto">
-            {/* CALL STACK */}
+          {/* 2x2 RUNTIME ARCHITECTURE GRID */}
+          <div className="flex-1 grid grid-cols-1 md:grid-cols-2 md:grid-rows-2 gap-3.5 min-h-0 lg:overflow-y-auto">
             <CallStack frames={currentState.callStack} />
-
-            {/* WEB APIS */}
             <WebApiBox tasks={currentState.webAPIs} />
-
-            {/* MICROTASK QUEUE */}
             <QueueBox
               title="Microtask Queue"
-              icon="🧪"
               tasks={currentState.microtaskQueue}
               type="microtask"
-              badgeColor="rose"
               emptyMessage="Microtask Queue Clean"
             />
-
-            {/* MACROTASK QUEUE */}
             <QueueBox
               title="Macrotask Queue"
-              icon="🎟️"
               tasks={currentState.macrotaskQueue}
               type="macrotask"
-              badgeColor="blue"
               emptyMessage="Macrotask Queue Clean"
             />
           </div>
-
-        </div>
+        </section>
       </div>
-      <ChatBot code={code} currentState={currentState} stepIndex={stepIndex} />
+
+      <ChatBot
+        code={code}
+        currentState={currentState}
+        stepIndex={safeStepIndex}
+        totalSteps={timeline.length}
+      />
     </main>
   );
 }

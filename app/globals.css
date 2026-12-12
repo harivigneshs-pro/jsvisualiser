@@ -1,44 +1,90 @@
 @import "tailwindcss";
 
+@theme inline {
+  --font-sans: "Inter", "Segoe UI", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
 :root {
-  --background: #090d16;
-  --foreground: #f8fafc;
+  --background: #060911;
+  --foreground: #f1f5f9;
 }
 
 body {
-  background: var(--background);
+  background-color: var(--background);
   color: var(--foreground);
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, 'Open Sans', 'Helvetica Neue', sans-serif;
-  overflow: hidden;
 }
 
-/* Custom Scrollbar Styles for Sleek Dark Theme */
+/* Subtle studio grid backdrop */
+.bg-observatory-grid {
+  background-image:
+    radial-gradient(circle at 18% 12%, rgba(20, 184, 166, 0.08), transparent 36%),
+    radial-gradient(circle at 85% 18%, rgba(56, 189, 248, 0.07), transparent 38%),
+    radial-gradient(circle at 55% 88%, rgba(139, 92, 246, 0.06), transparent 42%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.03) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.03) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 36px 36px, 36px 36px;
+}
+
+/* Custom Slim Scrollbar */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
 
 ::-webkit-scrollbar-track {
-  background: #0f172a;
+  background: rgba(15, 23, 42, 0.45);
 }
 
 ::-webkit-scrollbar-thumb {
-  background: #334155;
-  border-radius: 4px;
+  background: rgba(71, 85, 105, 0.6);
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: #475569;
+  background: rgba(100, 116, 139, 0.85);
 }
 
 /* Monaco Active Execution Line Styling */
 .active-execution-line {
-  background-color: rgba(20, 184, 166, 0.15) !important;
-  border-left: 4px solid #14b8a6 !important;
-  box-shadow: inset 2px 0 0 0 #14b8a6;
+  background: linear-gradient(90deg, rgba(20, 184, 166, 0.22) 0%, rgba(20, 184, 166, 0.04) 100%) !important;
+  border-left: 3px solid #2dd4bf !important;
 }
 
-/* Custom layout adjustments */
-.scale-102 {
-  transform: scale(1.02);
+.active-execution-glyph {
+  background: #2dd4bf;
+  width: 6px !important;
+  height: 6px !important;
+  border-radius: 9999px;
+  margin-left: 6px;
+  margin-top: 7px;
+  box-shadow: 0 0 8px #2dd4bf;
+}
+
+@keyframes fadeSlideUp {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-fade-slide-up {
+  animation: fadeSlideUp 0.22s ease-out both;
+}
+
+@keyframes spinSlow {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.animate-spin-slow {
+  animation: spinSlow 6s linear infinite;
 }
